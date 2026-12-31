@@ -55,16 +55,20 @@ func (c *Client) Pool() *KeyPool {
 	return c.pool
 }
 
-// CompletePlanner calls the high-capability planner model chain with full tool definitions.
+// CompletePlanner calls the planner model chain. When tools is nil, uses compact JSON-routed mode.
 func (c *Client) CompletePlanner(ctx context.Context, messages []Message, tools []Tool, onSwitch func(from, to, reason string)) (*CallResult, error) {
-	return c.Complete(ctx, messages, tools, CallOptions{
+	opts := CallOptions{
 		Models:              c.cfg.PlannerModels,
-		Temperature:         0.15,
-		MaxCompletionTokens: 8192,
-		ReasoningEffort:     "medium",
-		ToolChoice:          "auto",
+		Temperature:         0.1,
+		MaxCompletionTokens: 1400,
+		ReasoningEffort:     "low",
+		JSONMode:            len(tools) == 0,
 		OnAccountSwitch:     onSwitch,
-	})
+	}
+	if len(tools) > 0 {
+		opts.ToolChoice = "auto"
+	}
+	return c.Complete(ctx, messages, tools, opts)
 }
 
 // CompleteFast calls the ultra-fast model chain for log distillation and triage.
@@ -72,7 +76,7 @@ func (c *Client) CompleteFast(ctx context.Context, messages []Message, jsonMode 
 	return c.Complete(ctx, messages, nil, CallOptions{
 		Models:              c.cfg.FastModels,
 		Temperature:         0.1,
-		MaxCompletionTokens: 2500,
+		MaxCompletionTokens: 900,
 		ReasoningEffort:     "low",
 		JSONMode:            jsonMode,
 	})
@@ -190,12 +194,16 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool,
 				continue
 			}
 
-			// 5. Groq transient tool_use_failed (HTTP 400) -> retry once on same model, then try fallback model
-			if statusCode == http.StatusBadRequest && apiErr != nil && apiErr.Code == "tool_use_failed" {
+			// 5. Groq transient tool_use_failed / json_validate_failed (HTTP 400) -> retry once, then fallback model
+			if statusCode == http.StatusBadRequest && apiErr != nil &&
+				(apiErr.Code == "tool_use_failed" || apiErr.Code == "json_validate_failed") {
 				toolRetryCount++
-				log.Printf("[groq] tool_use_failed on %s (retry %d): %s", model, toolRetryCount, apiErr.Message)
+				log.Printf("[groq] %s on %s (retry %d): %s", apiErr.Code, model, toolRetryCount, apiErr.Message)
 				if toolRetryCount == 1 {
 					opts.Temperature = 0.0
+					if apiErr.Code == "json_validate_failed" {
+						opts.JSONMode = false
+					}
 					continue
 				}
 				break // move to next fallback model
