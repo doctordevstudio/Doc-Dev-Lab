@@ -101,10 +101,11 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: userMsg},
 	}
-	tools := AllTools()
 
 	var finalAPKPath string
+	var state missionState
 	remoteSteps := 0
+	badJSONStreak := 0
 	maxTotalTurns := sess.MaxIterations * 3
 	if maxTotalTurns < 18 {
 		maxTotalTurns = 18
@@ -126,10 +127,11 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 			messages = append(messages, groq.Message{Role: "user", Content: combined})
 		}
 
-		// Trim older middle tool outputs if conversation gets very long (keep system + opening user + recent turns).
-		messages = pruneMessageHistory(messages, 34)
+		// Keep context ultra-lean (10 messages max) while injecting live workspace state memory.
+		messages = pruneMessageHistory(messages, 10, state.Summary())
 
-		callRes, err := o.groqClient.CompletePlanner(ctx, messages, tools, func(from, to, reason string) {
+		// Pass tools=nil -> zero JSON tool-schema bloat; model routes via compact JSON envelope.
+		callRes, err := o.groqClient.CompletePlanner(ctx, messages, nil, func(from, to, reason string) {
 			sess.Publish("account_switch", map[string]any{
 				"from_account": from,
 				"to_account":   to,
@@ -149,30 +151,57 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 		assistantMsg := choice.Message
 		sess.RecordModelUsage(callRes.AccountLabel, callRes.ModelUsed, callRes.Response.Usage.TotalTokens)
 
-		// Emit AI reasoning / thought card to Android UI.
-		if strings.TrimSpace(assistantMsg.Content) != "" || strings.TrimSpace(assistantMsg.Reasoning) != "" {
-			sess.Publish("thought", map[string]any{
-				"turn":           turn,
-				"iteration":      remoteSteps,
-				"model":          callRes.ModelUsed,
-				"account":        callRes.AccountLabel,
-				"content":        strings.TrimSpace(assistantMsg.Content),
-				"reasoning":      truncateText(strings.TrimSpace(assistantMsg.Reasoning), 1000),
-				"tokens_total":   callRes.Response.Usage.TotalTokens,
-				"latency_ms":     callRes.LatencyMS,
-				"has_tool_calls": len(assistantMsg.ToolCalls) > 0,
-			})
+		rawContent := strings.TrimSpace(assistantMsg.Content)
+		dec, parseErr := parseAgentTurn(rawContent)
+		if parseErr != nil {
+			badJSONStreak++
+			if badJSONStreak >= 3 {
+				summary := rawContent
+				if summary == "" {
+					summary = "Mission stopped after repeated non-JSON responses."
+				}
+				o.finishMission(sess, "completed", finalAPKPath, summary, "")
+				return
+			}
+			messages = append(messages,
+				groq.Message{Role: "assistant", Content: truncateText(rawContent, 400)},
+				groq.Message{Role: "user", Content: `Invalid format. Reply ONLY with one valid JSON object: {"phase":"...","thought":"...","action":"tool","tool":"<name>","args":{...}} or {"phase":"DONE","action":"final","final_summary":"..."}`},
+			)
+			continue
 		}
+		badJSONStreak = 0
 
-		messages = append(messages, groq.Message{
-			Role:      "assistant",
-			Content:   assistantMsg.Content,
-			ToolCalls: assistantMsg.ToolCalls,
+		thoughtText := strings.TrimSpace(dec.Thought)
+		if thoughtText == "" {
+			thoughtText = strings.TrimSpace(assistantMsg.Reasoning)
+		}
+		sess.Publish("thought", map[string]any{
+			"turn":           turn,
+			"iteration":      remoteSteps,
+			"model":          callRes.ModelUsed,
+			"account":        callRes.AccountLabel,
+			"content":        thoughtText,
+			"reasoning":      truncateText(strings.TrimSpace(assistantMsg.Reasoning), 600),
+			"tokens_total":   callRes.Response.Usage.TotalTokens,
+			"latency_ms":     callRes.LatencyMS,
+			"has_tool_calls": dec.Action == "tool",
 		})
 
-		// No tool calls => AI has completed the mission and produced its final technical report.
-		if len(assistantMsg.ToolCalls) == 0 {
-			summary := strings.TrimSpace(assistantMsg.Content)
+		// Store compact assistant turn in history (saves tokens on every subsequent turn).
+		compactAssistant := mustJSON(map[string]any{
+			"phase":   dec.Phase,
+			"thought": truncateText(thoughtText, 180),
+			"action":  dec.Action,
+			"tool":    dec.Tool,
+			"args":    dec.Args,
+		})
+		messages = append(messages, groq.Message{Role: "assistant", Content: compactAssistant})
+
+		if dec.Action == "final" || strings.TrimSpace(dec.Tool) == "" {
+			summary := strings.TrimSpace(dec.FinalSummary)
+			if summary == "" {
+				summary = thoughtText
+			}
 			if summary == "" {
 				summary = "Mission completed."
 			}
@@ -180,144 +209,118 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 			return
 		}
 
-		// Execute requested tool call(s) sequentially.
-		for _, tc := range assistantMsg.ToolCalls {
-			if err := sess.WaitIfPaused(ctx); err != nil {
-				o.finishMission(sess, "canceled", finalAPKPath, "Mission canceled.", err.Error())
-				return
+		toolName := strings.TrimSpace(dec.Tool)
+		args := dec.Args
+		if args == nil {
+			args = map[string]any{}
+		}
+		o.updatePhaseForTool(sess, toolName)
+
+		var toolOutput string
+		var toolOK bool
+		var detectedErrSig string
+
+		if isSmartLocalTool(toolName) {
+			toolOutput, toolOK = o.executeLocalTool(sess, toolName, args)
+			if !toolOK {
+				detectedErrSig = NormalizeErrorSignature(toolOutput)
+			} else if toolName == "patch_backend_script" {
+				state.AddPatchedScript(strArg(args, "script_id"))
+			}
+			sess.AddJournal(toolName, toolOK, detectedErrSig, truncateText(toolOutput, 180))
+		} else {
+			remoteSteps++
+			sess.SetIteration(remoteSteps)
+
+			if isPatchingTool(toolName) {
+				if err := sess.WaitForPatchApproval(ctx, toolName, args); err != nil {
+					if errors.Is(err, session.ErrApprovalRejected) {
+						messages = append(messages, groq.Message{
+							Role:    "user",
+							Content: fmt.Sprintf("[TOOL RESULT: %s | ok=false]\nUser rejected this patch. Propose an alternative or safer approach.", toolName),
+						})
+						continue
+					}
+					o.finishMission(sess, "canceled", finalAPKPath, "Mission canceled while awaiting approval.", err.Error())
+					return
+				}
 			}
 
-			args, parseErr := tc.Function.ParseArguments()
-			if parseErr != nil {
-				errText := fmt.Sprintf(`{"ok":false,"error":%q}`, parseErr.Error())
+			enrichedArgs, routeNote, resolveErr := o.enrichRemoteToolArgs(toolName, args, req.DeviceCapabilities, &state)
+			if resolveErr != nil {
 				messages = append(messages, groq.Message{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Name:       tc.Function.Name,
-					Content:    errText,
+					Role:    "user",
+					Content: fmt.Sprintf("[TOOL RESULT: %s | ok=false]\nerror: %s", toolName, resolveErr.Error()),
 				})
 				continue
 			}
 
-			toolName := tc.Function.Name
-			o.updatePhaseForTool(sess, toolName)
-
-			var toolOutput string
-			var toolOK bool
-			var detectedErrSig string
-
-			if IsServerLocalTool(toolName) {
-				toolOutput, toolOK = o.executeLocalTool(sess, toolName, args)
-				if !toolOK {
-					detectedErrSig = NormalizeErrorSignature(toolOutput)
-				}
-				sess.AddJournal(toolName, toolOK, detectedErrSig, truncateText(toolOutput, 180))
-			} else {
-				remoteSteps++
-				sess.SetIteration(remoteSteps)
-
-				// Optional human-in-the-loop gate before modifying smali or native .so binaries.
-				if isPatchingTool(toolName) {
-					if err := sess.WaitForPatchApproval(ctx, toolName, args); err != nil {
-						if errors.Is(err, session.ErrApprovalRejected) {
-							messages = append(messages, groq.Message{
-								Role:       "tool",
-								ToolCallID: tc.ID,
-								Name:       toolName,
-								Content:    `{"ok":false,"error":"User rejected this patch. Propose an alternative or safer approach."}`,
-							})
-							continue
-						}
-						o.finishMission(sess, "canceled", finalAPKPath, "Mission canceled while awaiting approval.", err.Error())
-						return
-					}
-				}
-
-				// Resolve backend script contents into the dispatch payload so Android executes fresh patches immediately.
-				enrichedArgs, resolveErr := o.enrichRemoteToolArgs(toolName, args)
-				if resolveErr != nil {
-					messages = append(messages, groq.Message{
-						Role:       "tool",
-						ToolCallID: tc.ID,
-						Name:       toolName,
-						Content:    fmt.Sprintf(`{"ok":false,"error":%q}`, resolveErr.Error()),
-					})
-					continue
-				}
-
-				res, dispErr := sess.DispatchAndWait(ctx, toolName, enrichedArgs, o.cfg.ToolTimeout)
-				if errors.Is(dispErr, session.ErrSessionCanceled) {
-					o.finishMission(sess, "canceled", finalAPKPath, "Mission canceled.", dispErr.Error())
-					return
-				}
-
-				toolOK = res.OK && dispErr == nil
-				if p := extractFinalAPKPath(toolName, res); p != "" {
-					finalAPKPath = p
-				}
-
-				// Broadcast diff previews when Android reports patch diffs.
-				if diffStr, ok := res.Artifacts["diff"].(string); ok && strings.TrimSpace(diffStr) != "" {
-					sess.Publish("diff_preview", map[string]any{
-						"tool_name": toolName,
-						"target":    args["rel_path"],
-						"so_target": args["so_rel_path"],
-						"diff":      diffStr,
-					})
-				}
-
-				rawCombined := formatRemoteToolOutput(res)
-				detectedErrSig = NormalizeErrorSignature(rawCombined)
-				streak := sess.AddJournal(toolName, toolOK, detectedErrSig, buildJournalSummary(res))
-
-				// Distill oversized telemetry using fast model before inserting into Planner context.
-				distilled, compressed := o.compressor.CompressIfNeeded(ctx, toolName, rawCombined)
-				if compressed {
-					sess.Publish("telemetry_compressed", map[string]any{
-						"tool_name":  toolName,
-						"raw_chars":  len(rawCombined),
-						"kept_chars": len(distilled),
-					})
-				}
-				toolOutput = distilled
-
-				// Auto-enrich with Playbook hints when a known failure signature appears.
-				if detectedErrSig != "" {
-					lessons := o.playbook.Query(detectedErrSig+" "+res.Error+" "+res.Stderr, 3)
-					if streak >= 2 {
-						toolOutput += "\n\n" + BuildEscalationDirective(detectedErrSig, streak, lessons)
-						sess.Publish("strategy_pivot", map[string]any{
-							"error_signature": detectedErrSig,
-							"repeat_count":    streak,
-						})
-					} else if len(lessons) > 0 {
-						toolOutput += "\n\n[AUTO-PLAYBOOK MATCH]\n"
-						for _, l := range lessons {
-							toolOutput += fmt.Sprintf("- %s -> %s\n", l.ErrorSignature, l.FixStrategy)
-						}
-					}
-				}
+			res, dispErr := sess.DispatchAndWait(ctx, toolName, enrichedArgs, o.cfg.ToolTimeout)
+			if errors.Is(dispErr, session.ErrSessionCanceled) {
+				o.finishMission(sess, "canceled", finalAPKPath, "Mission canceled.", dispErr.Error())
+				return
 			}
 
-			messages = append(messages, groq.Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       toolName,
-				Content:    toolOutput,
-			})
+			toolOK = res.OK && dispErr == nil
+			if p := extractFinalAPKPath(toolName, res); p != "" {
+				finalAPKPath = p
+			}
+			state.RecordRemote(toolName, enrichedArgs, toolOK, finalAPKPath)
 
-			if remoteSteps >= sess.MaxIterations {
-				messages = append(messages, groq.Message{
-					Role:    "user",
-					Content: fmt.Sprintf("Iteration budget reached (%d/%d remote steps). Call finalize_and_export if a verified build is ready, or present your complete final findings now.", remoteSteps, sess.MaxIterations),
+			if diffStr, ok := res.Artifacts["diff"].(string); ok && strings.TrimSpace(diffStr) != "" {
+				sess.Publish("diff_preview", map[string]any{
+					"tool_name": toolName,
+					"target":    args["rel_path"],
+					"so_target": args["so_rel_path"],
+					"diff":      diffStr,
 				})
-				break
+			}
+
+			rawCombined := formatRemoteToolOutput(res)
+			detectedErrSig = NormalizeErrorSignature(rawCombined)
+			streak := sess.AddJournal(toolName, toolOK, detectedErrSig, buildJournalSummary(res))
+
+			distilled, compressed := o.compressor.CompressIfNeeded(ctx, toolName, rawCombined)
+			if compressed {
+				sess.Publish("telemetry_compressed", map[string]any{
+					"tool_name":  toolName,
+					"raw_chars":  len(rawCombined),
+					"kept_chars": len(distilled),
+				})
+			}
+			// Hard cap guarantees no single tool output can ever trigger HTTP 413 (>8K TPM).
+			toolOutput = truncateText(distilled, 2400)
+			if routeNote != "" {
+				toolOutput = routeNote + "\n" + toolOutput
+			}
+
+			if detectedErrSig != "" {
+				state.LastError = detectedErrSig
+				lessons := o.playbook.Query(detectedErrSig+" "+res.Error+" "+res.Stderr, 2)
+				if streak >= 2 {
+					toolOutput += "\n\n" + BuildEscalationDirective(detectedErrSig, streak, lessons)
+					sess.Publish("strategy_pivot", map[string]any{
+						"error_signature": detectedErrSig,
+						"repeat_count":    streak,
+					})
+				} else if len(lessons) > 0 {
+					toolOutput += "\n\n[PLAYBOOK]\n"
+					for _, l := range lessons {
+						toolOutput += fmt.Sprintf("- %s -> %s\n", l.ErrorSignature, l.FixStrategy)
+					}
+				}
 			}
 		}
+
+		// Feed tool result back cleanly as a structured user observation (compatible with JSONMode).
+		obs := fmt.Sprintf("[TOOL RESULT: %s | ok=%v]\n%s", toolName, toolOK, truncateText(toolOutput, 2600))
+		if remoteSteps >= sess.MaxIterations {
+			obs += fmt.Sprintf("\n\n[BUDGET] Reached %d/%d remote steps. Call finalize_and_export or return action=\"final\" now.", remoteSteps, sess.MaxIterations)
+		}
+		messages = append(messages, groq.Message{Role: "user", Content: obs})
 	}
 
 	o.finishMission(sess, "completed", finalAPKPath, "Mission reached maximum turns; inspect saved workspace and journal for details.", "")
-}
 
 func (o *Orchestrator) executeLocalTool(sess *session.Session, name string, args map[string]any) (string, bool) {
 	switch name {
@@ -327,15 +330,40 @@ func (o *Orchestrator) executeLocalTool(sess *session.Session, name string, args
 		items := o.scriptsMgr.List(cat, q)
 		return mustJSON(map[string]any{"ok": true, "count": len(items), "scripts": items}), true
 
+	case "find_in_backend_script":
+		id := strArg(args, "script_id")
+		query := strArg(args, "find")
+		ctxLines := intArg(args, "context_lines", 10)
+		if ctxLines < 2 || ctxLines > 25 {
+			ctxLines = 10
+		}
+		sc, ok := o.scriptsMgr.Get(id)
+		if !ok {
+			return mustJSON(map[string]any{"ok": false, "error": "script not found: " + id}), false
+		}
+		return findInScript(sc, query, ctxLines), true
+
+	case "get_tool_help":
+		return toolHelpText(strArg(args, "tool_name")), true
+
 	case "get_backend_script":
 		id := strArg(args, "script_id")
 		startLine := intArg(args, "start_line", 1)
 		endLine := intArg(args, "end_line", 0)
+		capped := false
+		if endLine <= 0 || endLine-startLine >= 60 {
+			endLine = startLine + 59
+			capped = true
+		}
 		slice, meta, err := o.scriptsMgr.GetSlice(id, startLine, endLine)
 		if err != nil {
 			return mustJSON(map[string]any{"ok": false, "error": err.Error()}), false
 		}
-		return fmt.Sprintf("Script: %s (v%d, %d lines)\n%s", meta.ID, meta.Version, meta.LineCount, slice), true
+		note := ""
+		if capped && meta.LineCount > endLine {
+			note = "\n[Capped to 60 lines to save tokens. Use find_in_backend_script(script_id, find) to jump directly to a target hook/function.]"
+		}
+		return fmt.Sprintf("Script: %s (v%d, %d lines)\n%s%s", meta.ID, meta.Version, meta.LineCount, slice, note), true
 
 	case "patch_backend_script":
 		id := strArg(args, "script_id")
@@ -408,25 +436,28 @@ func (o *Orchestrator) executeLocalTool(sess *session.Session, name string, args
 	}
 }
 
-// enrichRemoteToolArgs attaches exact current script content from the Go backend
-// so Android executes newly patched Frida/Python scripts without extra HTTP fetches.
-func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any) (map[string]any, error) {
-	enriched := make(map[string]any, len(args)+2)
+// enrichRemoteToolArgs resolves fresh backend scripts and applies smart device-capability routing.
+func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any, caps DeviceCapabilities, state *missionState) (map[string]any, string, error) {
+	enriched := make(map[string]any, len(args)+3)
 	for k, v := range args {
 		enriched[k] = v
 	}
+	var routeNote string
 
 	switch toolName {
 	case "run_frida_session":
+		if !caps.FridaClientReady {
+			return nil, "", errors.New("frida_client_ready=false on device; use inject_frida_gadget_harness(mode=\"embedded\", embedded_script=\"...\") + build_and_sign_apk + install_and_launch_target(wait_for_frida=false) instead")
+		}
 		ids := strSliceArg(args, "script_ids")
 		if len(ids) == 0 {
-			return nil, errors.New("run_frida_session requires at least one script_id in script_ids")
+			return nil, "", errors.New("run_frida_session requires at least one script_id in script_ids")
 		}
 		resolved := make([]map[string]any, 0, len(ids))
 		for _, id := range ids {
 			sc, ok := o.scriptsMgr.Get(id)
 			if !ok {
-				return nil, fmt.Errorf("backend script not found: %s (call list_backend_scripts first)", id)
+				return nil, "", fmt.Errorf("backend script not found: %s", id)
 			}
 			resolved = append(resolved, map[string]any{
 				"id":      sc.ID,
@@ -441,7 +472,7 @@ func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any
 		id := strArg(args, "script_id")
 		sc, ok := o.scriptsMgr.Get(id)
 		if !ok {
-			return nil, fmt.Errorf("backend python script not found: %s", id)
+			return nil, "", fmt.Errorf("backend python script not found: %s", id)
 		}
 		enriched["_resolved_script"] = map[string]any{
 			"id":      sc.ID,
@@ -451,23 +482,50 @@ func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any
 		}
 
 	case "inject_frida_gadget_harness":
-		if strArg(args, "mode") == "embedded" {
-			if id := strArg(args, "embedded_script"); id != "" {
-				sc, ok := o.scriptsMgr.Get(id)
-				if !ok {
-					return nil, fmt.Errorf("embedded_script not found: %s", id)
-				}
-				enriched["_resolved_script"] = map[string]any{
-					"id":      sc.ID,
-					"version": sc.Version,
-					"sha256":  sc.SHA256,
-					"content": sc.Content,
-				}
+		mode := strArg(args, "mode")
+		if mode == "" {
+			if caps.FridaClientReady {
+				mode = "listen"
+			} else {
+				mode = "embedded"
 			}
+			enriched["mode"] = mode
+		}
+		// Smart auto-route: if local frida CLI is unavailable, auto-switch listen -> embedded so capture still succeeds.
+		if mode == "listen" && !caps.FridaClientReady {
+			mode = "embedded"
+			enriched["mode"] = "embedded"
+			if strArg(enriched, "embedded_script") == "" {
+				enriched["embedded_script"] = "frida_native_jni_ssl_trace.js"
+			}
+			routeNote = "[SMART ROUTER] frida_client_ready=false -> auto-switched Gadget to mode=\"embedded\" with " + strArg(enriched, "embedded_script")
+		}
+		if mode == "embedded" {
+			id := strArg(enriched, "embedded_script")
+			if id == "" {
+				id = "frida_native_jni_ssl_trace.js"
+				enriched["embedded_script"] = id
+			}
+			sc, ok := o.scriptsMgr.Get(id)
+			if !ok {
+				return nil, "", fmt.Errorf("embedded_script not found: %s", id)
+			}
+			enriched["_resolved_script"] = map[string]any{
+				"id":      sc.ID,
+				"version": sc.Version,
+				"sha256":  sc.SHA256,
+				"content": sc.Content,
+			}
+		}
+
+	case "install_and_launch_target":
+		if state != nil && state.GadgetMode == "embedded" && boolArg(args, "wait_for_frida", false) {
+			enriched["wait_for_frida"] = false
+			routeNote = "[SMART ROUTER] Gadget is in embedded mode -> set wait_for_frida=false so app runs and streams logcat."
 		}
 	}
 
-	return enriched, nil
+	return enriched, routeNote, nil
 }
 
 func (o *Orchestrator) finishMission(sess *session.Session, status, finalAPK, summary, lastErr string) {
@@ -558,22 +616,245 @@ func extractFinalAPKPath(toolName string, res session.ToolResult) string {
 	return ""
 }
 
-func pruneMessageHistory(msgs []groq.Message, maxMsgs int) []groq.Message {
+func pruneMessageHistory(msgs []groq.Message, maxMsgs int, stateSummary string) []groq.Message {
 	if len(msgs) <= maxMsgs {
 		return msgs
 	}
-	// Preserve system (0) + initial user prompt (1), plus the most recent tail starting cleanly at an assistant or user turn.
 	cut := len(msgs) - (maxMsgs - 3)
-	for cut < len(msgs)-2 && msgs[cut].Role == "tool" {
-		cut++
+	if cut < 2 {
+		cut = 2
 	}
 	out := make([]groq.Message, 0, maxMsgs)
 	out = append(out, msgs[0], msgs[1], groq.Message{
 		Role:    "user",
-		Content: "[Earlier intermediate tool traces trimmed to stay within token budget; continue cleanly from current workspace state.]",
+		Content: "[ROLLED MEMORY — earlier verbose turns trimmed]\n" + stateSummary,
 	})
 	out = append(out, msgs[cut:]...)
 	return out
+}
+
+type agentTurnDecision struct {
+	Phase        string         `json:"phase"`
+	Thought      string         `json:"thought"`
+	Action       string         `json:"action"`
+	Tool         string         `json:"tool"`
+	Args         map[string]any `json:"args"`
+	Parameters   map[string]any `json:"parameters"`
+	FinalSummary string         `json:"final_summary"`
+	Summary      string         `json:"summary"`
+}
+
+func parseAgentTurn(raw string) (*agentTurnDecision, error) {
+	jsonStr := extractFirstJSONObject(raw)
+	if jsonStr == "" {
+		return nil, errors.New("no JSON object found in assistant response")
+	}
+	var dec agentTurnDecision
+	if err := json.Unmarshal([]byte(jsonStr), &dec); err != nil {
+		return nil, err
+	}
+	if len(dec.Args) == 0 && len(dec.Parameters) > 0 {
+		dec.Args = dec.Parameters
+	}
+	if dec.Args == nil {
+		dec.Args = map[string]any{}
+	}
+	if dec.FinalSummary == "" && dec.Summary != "" {
+		dec.FinalSummary = dec.Summary
+	}
+	dec.Action = strings.ToLower(strings.TrimSpace(dec.Action))
+	if dec.Action == "" {
+		if strings.TrimSpace(dec.Tool) != "" {
+			dec.Action = "tool"
+		} else if strings.TrimSpace(dec.FinalSummary) != "" {
+			dec.Action = "final"
+		}
+	}
+	if dec.Action != "tool" && dec.Action != "final" {
+		return nil, fmt.Errorf("invalid action %q", dec.Action)
+	}
+	return &dec, nil
+}
+
+func extractFirstJSONObject(s string) string {
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return ""
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
+			}
+		}
+	}
+	return ""
+}
+
+func isSmartLocalTool(name string) bool {
+	return IsServerLocalTool(name) || name == "find_in_backend_script" || name == "get_tool_help"
+}
+
+type missionState struct {
+	Decoded        bool
+	Inspected      bool
+	GadgetInjected bool
+	GadgetMode     string
+	LastBuiltAPK   string
+	PatchedScripts []string
+	PatchedFiles   []string
+	LastError      string
+}
+
+func (m *missionState) AddPatchedScript(id string) {
+	if id == "" {
+		return
+	}
+	for _, s := range m.PatchedScripts {
+		if s == id {
+			return
+		}
+	}
+	m.PatchedScripts = append(m.PatchedScripts, id)
+}
+
+func (m *missionState) RecordRemote(toolName string, args map[string]any, ok bool, builtAPK string) {
+	if !ok {
+		return
+	}
+	switch toolName {
+	case "decode_apk":
+		m.Decoded = true
+	case "inspect_apk_structure":
+		m.Inspected = true
+	case "inject_frida_gadget_harness":
+		m.GadgetInjected = true
+		m.GadgetMode = strArg(args, "mode")
+	case "build_and_sign_apk", "finalize_and_export":
+		if builtAPK != "" {
+			m.LastBuiltAPK = builtAPK
+		}
+	case "apply_find_replace":
+		if p := strArg(args, "rel_path"); p != "" {
+			m.PatchedFiles = append(m.PatchedFiles, p)
+		}
+	case "apply_native_so_patch":
+		if p := strArg(args, "so_rel_path"); p != "" {
+			m.PatchedFiles = append(m.PatchedFiles, p)
+		}
+	}
+}
+
+func (m *missionState) Summary() string {
+	return fmt.Sprintf(
+		"State: decoded=%v | inspected=%v | gadget=%v(%s) | last_apk=%s | patched_scripts=%v | patched_files=%v | last_err=%s",
+		m.Decoded, m.Inspected, m.GadgetInjected, m.GadgetMode, m.LastBuiltAPK, m.PatchedScripts, m.PatchedFiles, m.LastError,
+	)
+}
+
+// findInScript returns ONLY the matching code windows around `query` (or a compact outline if not found).
+func findInScript(sc scripts.Script, query string, ctxLines int) string {
+	norm := strings.ReplaceAll(sc.Content, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	q := strings.TrimSpace(query)
+	qLower := strings.ToLower(q)
+
+	type span struct{ lo, hi int }
+	var spans []span
+
+	if qLower != "" {
+		firstLineQ := strings.Split(qLower, "\n")[0]
+		for i, ln := range lines {
+			if strings.Contains(strings.ToLower(ln), firstLineQ) {
+				lo := i - ctxLines
+				if lo < 0 {
+					lo = 0
+				}
+				hi := i + ctxLines
+				if hi >= len(lines) {
+					hi = len(lines) - 1
+				}
+				if len(spans) > 0 && lo <= spans[len(spans)-1].hi+1 {
+					if hi > spans[len(spans)-1].hi {
+						spans[len(spans)-1].hi = hi
+					}
+				} else {
+					spans = append(spans, span{lo: lo, hi: hi})
+				}
+				if len(spans) >= 4 {
+					break
+				}
+			}
+		}
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Script: %s (v%d, %d lines) | find=%q\n", sc.ID, sc.Version, len(lines), q)
+	if len(spans) == 0 {
+		sb.WriteString("No exact match. Compact function/hook outline (pick a keyword or line range):\n")
+		shown := 0
+		for i, ln := range lines {
+			trim := strings.TrimSpace(ln)
+			if strings.HasPrefix(trim, "function ") ||
+				strings.HasPrefix(trim, "def ") ||
+				strings.HasPrefix(trim, "class ") ||
+				strings.Contains(trim, "Interceptor.attach") ||
+				strings.Contains(trim, "Java.perform") ||
+				strings.HasPrefix(trim, "const ") {
+				fmt.Fprintf(&sb, "%4d | %s\n", i+1, truncateText(ln, 110))
+				shown++
+				if shown >= 28 {
+					break
+				}
+			}
+		}
+		return sb.String()
+	}
+
+	for idx, sp := range spans {
+		if idx > 0 {
+			sb.WriteString("---\n")
+		}
+		for i := sp.lo; i <= sp.hi; i++ {
+			fmt.Fprintf(&sb, "%4d | %s\n", i+1, lines[i])
+		}
+	}
+	return sb.String()
+}
+
+func toolHelpText(name string) string {
+	docs := map[string]string{
+		"inject_frida_gadget_harness": `inject_frida_gadget_harness: {mode:"listen"|"embedded", stealth_lib?:"libaudio_fx.so", port?:29142, embedded_script?:"frida_native_jni_ssl_trace.js"}`,
+		"patch_backend_script":        `patch_backend_script: {script_id:"...", note:"...", edits:[{find:"exact multi-line snippet", replace:"new snippet", expected_occurrences:1}]}`,
+		"apply_find_replace":          `apply_find_replace: {rel_path:"smali/...", edits:[{find:"exact snippet", replace:"replacement", expected_occurrences:1}]}`,
+		"apply_native_so_patch":       `apply_native_so_patch: {so_rel_path:"lib/arm64-v8a/libfoo.so", file_offset_hex:"0x1234", expected_hex:"...", replacement_hex:"1f2003d5", note:"..."}`,
+		"install_and_launch_target":   `install_and_launch_target: {apk_rel_path?:"gadget.signed.apk", wait_for_frida?:false, observe_sec?:12}`,
+		"run_frida_session":           `run_frida_session: {script_ids:["frida_native_jni_ssl_trace.js"], timeout_sec?:15}`,
+	}
+	if d, ok := docs[name]; ok {
+		return d
+	}
+	return "Tool '" + name + "' uses the exact parameters shown in the compact tool menu."
 }
 
 func parseEditsArg(raw any) ([]scripts.FindReplaceEdit, error) {
