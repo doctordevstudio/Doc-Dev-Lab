@@ -42,6 +42,7 @@ func NewOrchestrator(
 	playbook *PlaybookStore,
 	hub *session.Hub,
 ) *Orchestrator {
+	ensureAntiGemBuiltinScript(scriptsMgr)
 	return &Orchestrator{
 		cfg:        cfg,
 		groqClient: groqClient,
@@ -105,6 +106,24 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 	var state missionState
 	remoteSteps := 0
 	badJSONStreak := 0
+
+	// PHASE 0 (0 AI TOKENS): Deterministic AntiGem-style pipeline before waking up the AI Brain.
+	preflightBrief, preBuiltAPK, preSteps, preCanceled := o.runDeterministicPreflight(sess, req, &state)
+	if preCanceled {
+		o.finishMission(sess, "canceled", preBuiltAPK, "Mission canceled during deterministic pre-flight.", "canceled")
+		return
+	}
+	if preBuiltAPK != "" {
+		finalAPKPath = preBuiltAPK
+	}
+	remoteSteps += preSteps
+	if preflightBrief != "" {
+		messages = append(messages, groq.Message{
+			Role:    "user",
+			Content: preflightBrief,
+		})
+	}
+
 	maxTotalTurns := sess.MaxIterations * 3
 	if maxTotalTurns < 18 {
 		maxTotalTurns = 18
@@ -241,7 +260,7 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 				}
 			}
 
-			enrichedArgs, routeNote, resolveErr := o.enrichRemoteToolArgs(toolName, args, req.DeviceCapabilities, &state)
+			enrichedArgs, routeNote, resolveErr := o.enrichRemoteToolArgs(toolName, args, req.APKMeta, req.DeviceCapabilities, &state)
 			if resolveErr != nil {
 				messages = append(messages, groq.Message{
 					Role:    "user",
@@ -430,7 +449,16 @@ func (o *Orchestrator) executeLocalTool(sess *session.Session, name string, args
 	}
 }
 
-func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any, caps DeviceCapabilities, state *missionState) (map[string]any, string, error) {
+func bindScriptMeta(content string, meta APKMetadata) string {
+	r := strings.NewReplacer(
+		"__ORIG_APK_PATH__", meta.APKPath,
+		"__TARGET_PKG__", meta.PackageName,
+		"__ORIG_CERT_SHA256__", meta.CertSHA256,
+	)
+	return r.Replace(content)
+}
+
+func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any, meta APKMetadata, caps DeviceCapabilities, state *missionState) (map[string]any, string, error) {
 	enriched := make(map[string]any, len(args)+3)
 	for k, v := range args {
 		enriched[k] = v
@@ -440,7 +468,7 @@ func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any
 	switch toolName {
 	case "run_frida_session":
 		if !caps.FridaClientReady {
-			return nil, "", errors.New("frida_client_ready=false on device; use inject_frida_gadget_harness(mode=\"embedded\", embedded_script=\"...\") + build_and_sign_apk + install_and_launch_target(wait_for_frida=false) instead")
+			return nil, "", errors.New("frida_client_ready=false on device; use inject_frida_gadget_harness(mode=\"embedded\", embedded_script=\"frida_antigem_core.js\") + build_and_sign_apk + install_and_launch_target(wait_for_frida=false) instead")
 		}
 		ids := strSliceArg(args, "script_ids")
 		if len(ids) == 0 {
@@ -456,7 +484,7 @@ func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any
 				"id":      sc.ID,
 				"version": sc.Version,
 				"sha256":  sc.SHA256,
-				"content": sc.Content,
+				"content": bindScriptMeta(sc.Content, meta),
 			})
 		}
 		enriched["_resolved_scripts"] = resolved
@@ -506,7 +534,7 @@ func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any
 				"id":      sc.ID,
 				"version": sc.Version,
 				"sha256":  sc.SHA256,
-				"content": sc.Content,
+				"content": bindScriptMeta(sc.Content, meta),
 			}
 		}
 
@@ -918,4 +946,367 @@ func truncateText(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+func (o *Orchestrator) runDeterministicPreflight(
+	sess *session.Session,
+	req MissionRequest,
+	state *missionState,
+) (brief string, builtAPK string, steps int, canceled bool) {
+	sessCtx := sess.Context()
+	var sb strings.Builder
+	sb.WriteString("=== PHASE 0 AUTO-PIPELINE BRIEF (0 AI TOKENS USED) ===\n")
+
+	runStep := func(tool string, args map[string]any) (session.ToolResult, bool, bool) {
+		o.updatePhaseForTool(sess, tool)
+		enriched, _, err := o.enrichRemoteToolArgs(tool, args, req.APKMeta, req.DeviceCapabilities, state)
+		if err != nil {
+			return session.ToolResult{ToolName: tool, OK: false, Error: err.Error()}, false, false
+		}
+		steps++
+		sess.SetIteration(steps)
+		res, dispErr := sess.DispatchAndWait(sessCtx, tool, enriched, o.cfg.ToolTimeout)
+		if errors.Is(dispErr, session.ErrSessionCanceled) || sessCtx.Err() != nil {
+			return res, false, true
+		}
+		ok := res.OK && dispErr == nil
+		if p := extractFinalAPKPath(tool, res); p != "" {
+			builtAPK = p
+		}
+		state.RecordRemote(tool, enriched, ok, builtAPK)
+		sig := NormalizeErrorSignature(formatRemoteToolOutput(res))
+		sess.AddJournal(tool, ok, sig, buildJournalSummary(res))
+		return res, ok, false
+	}
+
+	// 1. Decode APK (auto-fallback to no_res=true if aapt2 resources break)
+	decRes, decOK, stop := runStep("decode_apk", map[string]any{"no_res": false})
+	if stop {
+		return "", builtAPK, steps, true
+	}
+	decodedNoRes := false
+	if !decOK {
+		decRes, decOK, stop = runStep("decode_apk", map[string]any{"no_res": true})
+		if stop {
+			return "", builtAPK, steps, true
+		}
+		decodedNoRes = decOK
+	}
+	if !decOK {
+		fmt.Fprintf(&sb, "[DECODE FAILED] %s\n", truncateText(formatRemoteToolOutput(decRes), 600))
+		return sb.String(), builtAPK, steps, false
+	}
+
+	// 2. Structure + Stack & Packer fingerprinting
+	insRes, insOK, stop := runStep("inspect_apk_structure", map[string]any{})
+	if stop {
+		return "", builtAPK, steps, true
+	}
+	insOut := formatRemoteToolOutput(insRes)
+	stackInfo, isPacked := fingerprintStack(insOut)
+	fmt.Fprintf(&sb, "[STACK] %s | packed=%v | no_res=%v | ok=%v\n%s\n\n", stackInfo, isPacked, decodedNoRes, insOK, truncateText(insOut, 850))
+
+	// 3. One-shot static behavior scan (replaces 4-5 manual grep_smali turns)
+	scanRes, _, stop := runStep("scan_harmful_behaviors", map[string]any{})
+	if stop {
+		return "", builtAPK, steps, true
+	}
+	fmt.Fprintf(&sb, "[STATIC SCAN]\n%s\n\n", truncateText(formatRemoteToolOutput(scanRes), 600))
+
+	// 4. Auto Frida Gadget + Signature Killer + Packer Unpacker whenever runtime work is needed
+	lowPrompt := strings.ToLower(req.UserPrompt)
+	wantsRuntime := isPacked ||
+		strings.Contains(lowPrompt, "frida") ||
+		strings.Contains(lowPrompt, "gadget") ||
+		strings.Contains(lowPrompt, "api") ||
+		strings.Contains(lowPrompt, "traffic") ||
+		strings.Contains(lowPrompt, "runtime") ||
+		strings.Contains(lowPrompt, "ssl") ||
+		strings.Contains(lowPrompt, "unpack") ||
+		strings.Contains(lowPrompt, "crash") ||
+		strings.Contains(lowPrompt, "bypass") ||
+		strings.Contains(lowPrompt, "fix") ||
+		strings.Contains(lowPrompt, "sig")
+
+	if !wantsRuntime {
+		sb.WriteString("Static recon finished. Perform only the targeted analysis or edits requested.\n")
+		return sb.String(), builtAPK, steps, false
+	}
+
+	mode := "embedded"
+	if req.DeviceCapabilities.FridaClientReady {
+		mode = "listen"
+	}
+	gadgetArgs := map[string]any{
+		"mode":            mode,
+		"stealth_lib":     "libmedia_codec_ext.so",
+		"port":            29417,
+		"embedded_script": "frida_antigem_core.js",
+	}
+
+	injRes, injOK, stop := runStep("inject_frida_gadget_harness", gadgetArgs)
+	if stop {
+		return "", builtAPK, steps, true
+	}
+
+	bldOK := false
+	var bldRes session.ToolResult
+	if injOK {
+		bldRes, bldOK, stop = runStep("build_and_sign_apk", map[string]any{"output_tag": "gadget"})
+		if stop {
+			return "", builtAPK, steps, true
+		}
+		if !bldOK && !decodedNoRes {
+			_, _, stop = runStep("sanitize_resources", map[string]any{})
+			if stop {
+				return "", builtAPK, steps, true
+			}
+			bldRes, bldOK, stop = runStep("build_and_sign_apk", map[string]any{"output_tag": "gadget"})
+			if stop {
+				return "", builtAPK, steps, true
+			}
+		}
+		if !bldOK && !decodedNoRes {
+			_, d2OK, stop := runStep("decode_apk", map[string]any{"no_res": true})
+			if stop {
+				return "", builtAPK, steps, true
+			}
+			if d2OK {
+				_, _, stop = runStep("inject_frida_gadget_harness", gadgetArgs)
+				if stop {
+					return "", builtAPK, steps, true
+				}
+				bldRes, bldOK, stop = runStep("build_and_sign_apk", map[string]any{"output_tag": "gadget"})
+				if stop {
+					return "", builtAPK, steps, true
+				}
+			}
+		}
+	}
+
+	// Self-heal fallback: use Termux `objection patchapk` if smali/apktool injection failed
+	if !bldOK && req.APKMeta.APKPath != "" {
+		objOut := "/storage/emulated/0/DocDevLab/tools/objection_patched.apk"
+		objCmd := fmt.Sprintf("rm -f '%s' && objection patchapk -s '%s' -a arm64-v8a -d '%s' 2>&1 || true", objOut, req.APKMeta.APKPath, objOut)
+		oRes, oOK, stop := runStep("run_termux_shell", map[string]any{"command": objCmd, "timeout_sec": 240})
+		if stop {
+			return "", builtAPK, steps, true
+		}
+		if oOK && strings.Contains(strings.ToLower(oRes.Stdout), "signing") {
+			builtAPK = objOut
+			bldOK = true
+			mode = "listen"
+			state.GadgetInjected = true
+			state.GadgetMode = "listen"
+			sb.WriteString("[AUTO-FALLBACK] objection patchapk succeeded -> " + objOut + "\n")
+		} else {
+			fmt.Fprintf(&sb, "[BUILD/INJECT FAILED]\ninject=%v\nbuild=%s\nobjection=%s\n", injOK, truncateText(formatRemoteToolOutput(bldRes), 400), truncateText(formatRemoteToolOutput(injRes)+" "+oRes.Stdout, 300))
+			return sb.String(), builtAPK, steps, false
+		}
+	}
+
+	// 5. Auto-install via Shizuku & capture live runtime traffic / unpacked DEX / crash offsets
+	if req.DeviceCapabilities.ShizukuReady && builtAPK != "" {
+		instRes, instOK, stop := runStep("install_and_launch_target", map[string]any{
+			"apk_rel_path":   builtAPK,
+			"wait_for_frida": mode == "listen",
+			"observe_sec":    12,
+		})
+		if stop {
+			return "", builtAPK, steps, true
+		}
+		fmt.Fprintf(&sb, "[LIVE LAUNCH] ok=%v | apk=%s\n%s\n\n", instOK, builtAPK, truncateText(formatRemoteToolOutput(instRes), 850))
+
+		if instOK && mode == "listen" && req.DeviceCapabilities.FridaClientReady {
+			fridaRes, fridaOK, stop := runStep("run_frida_session", map[string]any{
+				"script_ids":  []string{"frida_antigem_core.js", "frida_ssl_unpin.js"},
+				"timeout_sec": 15,
+			})
+			if stop {
+				return "", builtAPK, steps, true
+			}
+			fmt.Fprintf(&sb, "[LIVE FRIDA CAPTURE] ok=%v\n%s\n\n", fridaOK, truncateText(formatRemoteToolOutput(fridaRes), 1000))
+		}
+	}
+
+	sb.WriteString("Phase 0 complete. If a crash offset, signature kill, or unpacked DEX appeared above, fix/analyze surgically (use find_in_backend_script before patch_backend_script, or run_termux_shell/run_shizuku_shell/interact_ui). Otherwise present verified findings and finalize.\n")
+	return sb.String(), builtAPK, steps, false
+}
+
+func fingerprintStack(inspectOut string) (string, bool) {
+	low := strings.ToLower(inspectOut)
+	var tags []string
+	packed := false
+	packers := []string{"libjiagu", "libdexhelper", "libsecmain", "libtup", "libmobisec", "libbaiduprotect", "libprotectclass", "libkwscmm", "libdxshell", "stubapp", "proxyapplication", "dexprotector", "npmanager"}
+	for _, p := range packers {
+		if strings.Contains(low, p) {
+			packed = true
+			tags = append(tags, "Packer("+p+")")
+			break
+		}
+	}
+	if strings.Contains(low, "libflutter.so") {
+		tags = append(tags, "Flutter")
+	}
+	if strings.Contains(low, "libil2cpp.so") {
+		tags = append(tags, "Unity/IL2CPP")
+	}
+	if strings.Contains(low, "libhermes.so") || strings.Contains(low, "libreactnativejni.so") {
+		tags = append(tags, "ReactNative")
+	}
+	if strings.Contains(low, "libmono") {
+		tags = append(tags, "Xamarin/Mono")
+	}
+	if len(tags) == 0 {
+		tags = append(tags, "Standard Java/Kotlin/Native")
+	}
+	return strings.Join(tags, "+"), packed
+}
+
+func ensureAntiGemBuiltinScript(mgr *scripts.Manager) {
+	if _, ok := mgr.Get("frida_antigem_core.js"); ok {
+		return
+	}
+	_, _ = mgr.Create(scripts.Script{
+		ID:          "frida_antigem_core.js",
+		Category:    "frida",
+		Title:       "AntiGem Core (SigKiller + Packer DEX Dumper + SSL + Crash Trap)",
+		Description: "Auto-spoofs native/Java APK signature checks, dumps runtime-decrypted DEX from ART memory, traces native SSL/OkHttp API traffic, and logs exact module+offset crashes.",
+		Content: `'use strict';
+const ORIG_APK_COPY = "__ORIG_APK_PATH__";
+const TARGET_PKG = "__TARGET_PKG__";
+const ORIG_CERT_HEX = "";
+const DUMP_DIR_BASE = "/sdcard/DocDevLab/dumps";
+
+function logTag(tag, msg) { try { console.log("[ANTIGEM][" + tag + "] " + msg); } catch (_) {} }
+
+(function installCrashTrap() {
+  Process.setExceptionHandler(function (d) {
+    const pm = Process.findModuleByAddress(d.address);
+    const pc = pm ? pm.name + "+0x" + d.address.sub(pm.base).toString(16) : d.address;
+    const lr = d.context && d.context.lr ? d.context.lr : null;
+    const lm = lr ? Process.findModuleByAddress(lr) : null;
+    const lrS = lm ? lm.name + "+0x" + lr.sub(lm.base).toString(16) : String(lr || "n/a");
+    logTag("CRASH", "type=" + d.type + " PC=" + pc + " LR=" + lrS);
+    return false;
+  });
+  ["exit", "_exit", "abort"].forEach(function (fn) {
+    const addr = Module.findExportByName("libc.so", fn);
+    if (!addr) return;
+    Interceptor.attach(addr, {
+      onEnter: function (args) {
+        const bt = Thread.backtrace(this.context, Backtracer.ACCURATE).slice(0, 6).map(function (a) {
+          const m = Process.findModuleByAddress(a);
+          return m ? m.name + "+0x" + a.sub(m.base).toString(16) : a;
+        }).join(" <- ");
+        logTag("KILL", fn + "(" + args[0].toInt32() + ") bt=" + bt);
+      }
+    });
+  });
+})();
+
+(function installNativeApkRedirect() {
+  if (!ORIG_APK_COPY || ORIG_APK_COPY.indexOf("__") === 0) return;
+  const openat = Module.findExportByName("libc.so", "openat") || Module.findExportByName("libc.so", "__openat");
+  if (!openat) return;
+  Interceptor.attach(openat, {
+    onEnter: function (args) {
+      const p = args[1].readUtf8String();
+      if (p && p.indexOf("/base.apk") !== -1 && p.indexOf("/data/app/") !== -1) {
+        logTag("SIG_NATIVE", "Redirected base.apk read -> " + ORIG_APK_COPY);
+        this._fake = Memory.allocUtf8String(ORIG_APK_COPY);
+        args[1] = this._fake;
+      }
+    }
+  });
+})();
+
+(function installDexDumper() {
+  const dumped = new Set();
+  const libart = Process.findModuleByName("libart.so") || Process.findModuleByName("libdexfile.so");
+  if (!libart) return;
+  libart.enumerateSymbols().filter(function (s) {
+    return s.name.indexOf("DexFileLoader") !== -1 && (s.name.indexOf("OpenCommon") !== -1 || s.name.indexOf("OpenMemory") !== -1);
+  }).slice(0, 4).forEach(function (sym) {
+    try {
+      Interceptor.attach(sym.address, {
+        onEnter: function (args) {
+          for (let i = 0; i < 4; i++) {
+            try {
+              const ptr = args[i];
+              if (ptr.isNull()) continue;
+              if (ptr.readU32() === 0x0a786564) {
+                const sz = ptr.add(0x20).readU32();
+                if (sz > 1024 && sz < 60 * 1024 * 1024) {
+                  const key = ptr + "_" + sz;
+                  if (!dumped.has(key)) {
+                    dumped.add(key);
+                    const out = DUMP_DIR_BASE + "/" + TARGET_PKG + "_unpacked_" + dumped.size + "_" + sz + ".dex";
+                    try {
+                      const f = new File(out, "wb");
+                      f.write(ptr.readByteArray(sz));
+                      f.flush();
+                      f.close();
+                      logTag("UNPACK_DEX", "Dumped " + sz + "B -> " + out);
+                    } catch (e) {
+                      logTag("UNPACK_DEX", "Detected DEX (" + sz + "B) err=" + e);
+                    }
+                  }
+                }
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+      });
+    } catch (_) {}
+  });
+})();
+
+(function installNativeSslTrace() {
+  Process.enumerateModules().forEach(function (m) {
+    if (!/ssl|crypto|cronet|flutter/i.test(m.name)) return;
+    ["SSL_write", "SSL_read"].forEach(function (fn) {
+      const addr = m.findExportByName(fn);
+      if (!addr) return;
+      Interceptor.attach(addr, {
+        onEnter: function (args) { this.buf = args[1]; },
+        onLeave: function (ret) {
+          const n = ret.toInt32();
+          if (n <= 0 || !this.buf) return;
+          try {
+            const s = this.buf.readUtf8String(Math.min(n, 512));
+            if (s && /(HTTP\/|GET |POST |PUT |Authorization:|"token"|"code"|"status"|\{)/i.test(s)) {
+              logTag(fn, s.replace(/\r?\n/g, " | ").slice(0, 360));
+            }
+          } catch (_) {}
+        }
+      });
+    });
+  });
+})();
+
+setImmediate(function () {
+  if (!Java.available || !ORIG_CERT_HEX) return;
+  try {
+    Java.perform(function () {
+      const Sig = Java.use("android.content.pm.Signature");
+      const fake = Sig.$new(ORIG_CERT_HEX);
+      const APM = Java.use("android.app.ApplicationPackageManager");
+      APM.getPackageInfo.overloads.forEach(function (ov) {
+        ov.implementation = function () {
+          const info = ov.apply(this, arguments);
+          try {
+            if (info && info.signatures && info.signatures.value) {
+              info.signatures.value = Java.array("android.content.pm.Signature", [fake]);
+              logTag("SIG_JAVA", "Spoofed signatures for " + info.packageName.value);
+            }
+          } catch (_) {}
+          return info;
+        };
+      });
+    });
+  } catch (e) { logTag("JAVA_SKIP", String(e)); }
+});
+`,
+	})
 }
