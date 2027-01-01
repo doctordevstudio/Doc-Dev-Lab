@@ -66,12 +66,15 @@ Patching (STRICT Find-and-Replace ONLY — never rewrite full files):
 - apply_find_replace {rel_path:str, edits:[{find:str, replace:str, expected_occurrences?:int}]}
 - apply_native_so_patch {so_rel_path:str, file_offset_hex:str, expected_hex:str, replacement_hex:str, note?:str}
 
-Frida Gadget & Runtime:
+Frida Gadget, Universal Bridges & Runtime:
 - inject_frida_gadget_harness {mode:"listen"|"embedded", stealth_lib?:str, port?:int, embedded_script?:str}
 - build_and_sign_apk {output_tag?:str}
 - install_and_launch_target {apk_rel_path?:str, wait_for_frida?:bool, observe_sec?:int}
 - run_frida_session {script_ids:[str], timeout_sec?:int}
 - read_live_ui_state {}
+- interact_ui {action:"tap"|"back"|"home"|"text"|"swipe_up", x?:int, y?:int, text?:str}
+- run_termux_shell {command:str, cwd?:str, timeout_sec?:int}  // Full Termux access: objection, frida, apktool, python3, readelf, strings, zipalign, apksigner
+- run_shizuku_shell {command:str, timeout_sec?:int}          // Full UID 2000 ADB shell: logcat, dumpsys, pm, am, tombstones
 - finalize_and_export {strip_gadget?:bool, report_markdown:str}
 
 Smart Script Editing & Memory (Server-Local, instant):
