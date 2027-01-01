@@ -58,7 +58,6 @@ func (o *Orchestrator) StartMission(req MissionRequest) (*session.Session, error
 		return nil, errors.New("user_prompt is required")
 	}
 
-	// Merge persisted cross-app playbook & custom scripts sent by the phone (survives Render Free Tier restarts).
 	if len(req.Playbook) > 0 {
 		o.playbook.MergeFromClient(req.Playbook)
 	}
@@ -121,16 +120,13 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 			return
 		}
 
-		// Inject any live steering notes typed by the user mid-mission.
 		if notes := sess.DrainUserNotes(); len(notes) > 0 {
 			combined := "LIVE USER STEERING NOTE:\n- " + strings.Join(notes, "\n- ")
 			messages = append(messages, groq.Message{Role: "user", Content: combined})
 		}
 
-		// Keep context ultra-lean (10 messages max) while injecting live workspace state memory.
 		messages = pruneMessageHistory(messages, 10, state.Summary())
 
-		// Pass tools=nil -> zero JSON tool-schema bloat; model routes via compact JSON envelope.
 		callRes, err := o.groqClient.CompletePlanner(ctx, messages, nil, func(from, to, reason string) {
 			sess.Publish("account_switch", map[string]any{
 				"from_account": from,
@@ -187,7 +183,6 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 			"has_tool_calls": dec.Action == "tool",
 		})
 
-		// Store compact assistant turn in history (saves tokens on every subsequent turn).
 		compactAssistant := mustJSON(map[string]any{
 			"phase":   dec.Phase,
 			"thought": truncateText(thoughtText, 180),
@@ -288,7 +283,6 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 					"kept_chars": len(distilled),
 				})
 			}
-			// Hard cap guarantees no single tool output can ever trigger HTTP 413 (>8K TPM).
 			toolOutput = truncateText(distilled, 2400)
 			if routeNote != "" {
 				toolOutput = routeNote + "\n" + toolOutput
@@ -312,7 +306,6 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 			}
 		}
 
-		// Feed tool result back cleanly as a structured user observation (compatible with JSONMode).
 		obs := fmt.Sprintf("[TOOL RESULT: %s | ok=%v]\n%s", toolName, toolOK, truncateText(toolOutput, 2600))
 		if remoteSteps >= sess.MaxIterations {
 			obs += fmt.Sprintf("\n\n[BUDGET] Reached %d/%d remote steps. Call finalize_and_export or return action=\"final\" now.", remoteSteps, sess.MaxIterations)
@@ -321,6 +314,7 @@ func (o *Orchestrator) runMissionLoop(sess *session.Session, req MissionRequest)
 	}
 
 	o.finishMission(sess, "completed", finalAPKPath, "Mission reached maximum turns; inspect saved workspace and journal for details.", "")
+}
 
 func (o *Orchestrator) executeLocalTool(sess *session.Session, name string, args map[string]any) (string, bool) {
 	switch name {
@@ -436,7 +430,6 @@ func (o *Orchestrator) executeLocalTool(sess *session.Session, name string, args
 	}
 }
 
-// enrichRemoteToolArgs resolves fresh backend scripts and applies smart device-capability routing.
 func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any, caps DeviceCapabilities, state *missionState) (map[string]any, string, error) {
 	enriched := make(map[string]any, len(args)+3)
 	for k, v := range args {
@@ -491,7 +484,6 @@ func (o *Orchestrator) enrichRemoteToolArgs(toolName string, args map[string]any
 			}
 			enriched["mode"] = mode
 		}
-		// Smart auto-route: if local frida CLI is unavailable, auto-switch listen -> embedded so capture still succeeds.
 		if mode == "listen" && !caps.FridaClientReady {
 			mode = "embedded"
 			enriched["mode"] = "embedded"
@@ -772,7 +764,6 @@ func (m *missionState) Summary() string {
 	)
 }
 
-// findInScript returns ONLY the matching code windows around `query` (or a compact outline if not found).
 func findInScript(sc scripts.Script, query string, ctxLines int) string {
 	norm := strings.ReplaceAll(sc.Content, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
